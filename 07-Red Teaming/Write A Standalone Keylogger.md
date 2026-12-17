@@ -24,7 +24,7 @@
 
 ---
 
-## Lab Steps
+## Steps
 ### Step 1 – C++ Source Code Preparation
 
 - Reviewed the supplied C++ source code.
