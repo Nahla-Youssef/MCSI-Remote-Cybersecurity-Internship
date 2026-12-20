@@ -430,7 +430,6 @@ notepad C:\Windows-Host-Enumeration-Lab\scripts\Windows-Host-Enumeration.ps1
 ```
 
 ```powershell
- 
 # ============================================================
 # WINDOWS HOST ENUMERATION SAFE LAB
 # ============================================================
@@ -886,8 +885,294 @@ function Get-RDPEventLogMetadata {
     @($results)
 }
 
+
 # ------------------------------------------------------------
-# 8. NETWORK ADAPTERS
+# 8. ACTUAL RDP SESSION HISTORY (READ-ONLY)
+#
+# Reads saved RDP client targets from HKCU and relevant
+# TerminalServices event records from the local event logs.
+# Results remain local and are NOT sent to the Kali receiver.
+# ------------------------------------------------------------
+
+function Get-ActualRDPHistory {
+
+    $serversPath = "HKCU:\Software\Microsoft\Terminal Server Client\Servers"
+    $defaultPath = "HKCU:\Software\Microsoft\Terminal Server Client\Default"
+    $registryEntries = @()
+    $registrySourceStatus = @()
+
+    # RDP client MRU targets (Default key: MRU0, MRU1, etc.)
+    if (Test-Path -LiteralPath $defaultPath) {
+        try {
+            $defaultData = Get-ItemProperty -LiteralPath $defaultPath -ErrorAction Stop
+            $defaultValues = @($defaultData.PSObject.Properties | Where-Object {
+                $_.Name -match '^MRU[0-9]+$'
+            })
+
+            foreach ($value in ($defaultValues | Sort-Object {
+                [int]($_.Name -replace '^MRU', '')
+            })) {
+                $registryEntries += [PSCustomObject]@{
+                    Source = "RDP Client Default MRU Registry"
+                    Server = [string]$value.Value
+                    UsernameHint = ""
+                    MRUValueName = $value.Name
+                    RegistryPath = $defaultPath
+                }
+            }
+            $registrySourceStatus += [PSCustomObject]@{
+                RegistryPath = $defaultPath
+                Status = "Success"
+                EntriesRead = $defaultValues.Count
+            }
+        }
+        catch {
+            $registrySourceStatus += [PSCustomObject]@{
+                RegistryPath = $defaultPath
+                Status = "AccessDeniedOrReadError"
+                EntriesRead = 0
+            }
+        }
+    }
+    else {
+        $registrySourceStatus += [PSCustomObject]@{
+            RegistryPath = $defaultPath
+            Status = "KeyNotPresent"
+            EntriesRead = 0
+        }
+    }
+
+    # Per-server RDP client metadata and username hints.
+    if (Test-Path -LiteralPath $serversPath) {
+        try {
+            $serverKeys = @(Get-ChildItem -LiteralPath $serversPath -ErrorAction Stop)
+            $serverEntryCount = 0
+
+            foreach ($serverKey in $serverKeys) {
+                try {
+                    $serverData = Get-ItemProperty -LiteralPath $serverKey.PSPath -ErrorAction Stop
+                    $registryEntries += [PSCustomObject]@{
+                        Source = "RDP Client Servers Registry"
+                        Server = [string]$serverKey.PSChildName
+                        UsernameHint = [string]$serverData.UsernameHint
+                        MRUValueName = ""
+                        RegistryPath = $serversPath
+                    }
+                    $serverEntryCount++
+                }
+                catch {
+                    Write-Warning "Unable to read one saved RDP server registry entry."
+                }
+            }
+
+            $registrySourceStatus += [PSCustomObject]@{
+                RegistryPath = $serversPath
+                Status = "Success"
+                EntriesRead = $serverEntryCount
+            }
+        }
+        catch {
+            $registrySourceStatus += [PSCustomObject]@{
+                RegistryPath = $serversPath
+                Status = "AccessDeniedOrReadError"
+                EntriesRead = 0
+            }
+        }
+    }
+    else {
+        $registrySourceStatus += [PSCustomObject]@{
+            RegistryPath = $serversPath
+            Status = "KeyNotPresent"
+            EntriesRead = 0
+        }
+    }
+
+    $eventLogNames = @(
+        "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
+        "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational"
+    )
+
+    $eventRecords = @()
+    $eventLogStatus = @()
+    $startTime = (Get-Date).AddDays(-30)
+
+    foreach ($logName in $eventLogNames) {
+        $eventIds = if ($logName -like "*LocalSessionManager*") {
+            @(21, 22, 23, 24, 25)
+        }
+        else {
+            @(1149)
+        }
+
+        try {
+            $logInfo = Get-WinEvent -ListLog $logName -ErrorAction Stop
+
+            if (-not $logInfo.IsEnabled) {
+                $eventLogStatus += [PSCustomObject]@{
+                    LogName = $logName
+                    Status = "Disabled"
+                    EventsRead = 0
+                }
+                continue
+            }
+
+            try {
+                $events = @(Get-WinEvent -FilterHashtable @{
+                    LogName = $logName
+                    Id = $eventIds
+                    StartTime = $startTime
+                } -MaxEvents 100 -ErrorAction Stop)
+
+                foreach ($event in $events) {
+                    $eventRecords += [PSCustomObject]@{
+                        Source = $logName
+                        TimeCreated = $event.TimeCreated
+                        EventID = $event.Id
+                        RecordID = $event.RecordId
+                        LevelDisplayName = $event.LevelDisplayName
+                        Message = [string]$event.Message
+                    }
+                }
+
+                $eventLogStatus += [PSCustomObject]@{
+                    LogName = $logName
+                    Status = "Success"
+                    EventsRead = $events.Count
+                }
+            }
+            catch {
+                if ($_.Exception.Message -match 'No events were found') {
+                    $eventLogStatus += [PSCustomObject]@{
+                        LogName = $logName
+                        Status = "NoMatchingEvents"
+                        EventsRead = 0
+                    }
+                }
+                else {
+                    $eventLogStatus += [PSCustomObject]@{
+                        LogName = $logName
+                        Status = "QueryFailedOrAccessDenied"
+                        EventsRead = 0
+                    }
+                }
+            }
+        }
+        catch {
+            $eventLogStatus += [PSCustomObject]@{
+                LogName = $logName
+                Status = "UnavailableOrAccessDenied"
+                EventsRead = 0
+            }
+        }
+    }
+
+    [PSCustomObject]@{
+        RegistrySources = @($registrySourceStatus)
+        SavedRDPServers = @($registryEntries)
+        SavedRDPServerCount = $registryEntries.Count
+        EventLogs = @($eventLogStatus)
+        EventRecords = @($eventRecords | Sort-Object TimeCreated -Descending)
+        EventRecordCount = $eventRecords.Count
+        EventQueryWindowDays = 30
+        EventRecordLimitPerLog = 100
+        EventIDNotes = "LocalSessionManager: 21 logon, 22 shell start, 23 logoff, 24 disconnect, 25 reconnect; RemoteConnectionManager: 1149 authentication succeeded."
+        CollectionMode = "Read-only; local display only"
+        TransmittedToReceiver = $false
+    }
+}
+
+# ------------------------------------------------------------
+# 9. ACTUAL RUN MRU REGISTRY HISTORY (READ-ONLY)
+#
+# Reads the current user's RunMRU key and honors MRUList order.
+# The collected command history remains local only.
+# ------------------------------------------------------------
+
+function Get-ActualRunMRUHistory {
+
+    $registryPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
+    $entries = @()
+    $status = "Unavailable"
+    $mruOrder = ""
+
+    if (-not (Test-Path -LiteralPath $registryPath)) {
+        return [PSCustomObject]@{
+            RegistryPath = $registryPath
+            CollectionStatus = "KeyNotPresent"
+            EntryCount = 0
+            MRUList = ""
+            Entries = @()
+            CollectionMode = "Read-only; local display only"
+            TransmittedToReceiver = $false
+        }
+    }
+
+    try {
+        $keyData = Get-ItemProperty -LiteralPath $registryPath -ErrorAction Stop
+        $mruOrder = [string]$keyData.MRUList
+
+        $valueProperties = @($keyData.PSObject.Properties | Where-Object {
+            $_.Name -ne "PSPath" -and
+            $_.Name -ne "PSParentPath" -and
+            $_.Name -ne "PSChildName" -and
+            $_.Name -ne "PSDrive" -and
+            $_.Name -ne "PSProvider" -and
+            $_.Name -ne "MRUList"
+        })
+
+        $orderedNames = @()
+        foreach ($character in $mruOrder.ToCharArray()) {
+            $valueName = [string]$character
+            if ($valueProperties.Name -contains $valueName) {
+                $orderedNames += $valueName
+            }
+        }
+
+        # Include any values not referenced in MRUList, without inventing an order.
+        foreach ($property in $valueProperties) {
+            if ($orderedNames -notcontains $property.Name) {
+                $orderedNames += $property.Name
+            }
+        }
+
+        $position = 0
+        foreach ($valueName in $orderedNames) {
+            $property = $valueProperties | Where-Object { $_.Name -eq $valueName } |
+                Select-Object -First 1
+
+            if ($null -ne $property) {
+                $position++
+                $rawCommand = [string]$property.Value
+
+                $entries += [PSCustomObject]@{
+                    MRUPosition = $position
+                    ValueName = $valueName
+                    Command = ($rawCommand -replace '\\1$', '')
+                    RawRegistryValue = $rawCommand
+                    Source = "RunMRU Registry"
+                }
+            }
+        }
+
+        $status = "Success"
+    }
+    catch {
+        $status = "AccessDeniedOrReadError"
+    }
+
+    [PSCustomObject]@{
+        RegistryPath = $registryPath
+        CollectionStatus = $status
+        EntryCount = $entries.Count
+        MRUList = [string]$mruOrder
+        Entries = @($entries)
+        CollectionMode = "Read-only; local display only"
+        TransmittedToReceiver = $false
+    }
+}
+
+# ------------------------------------------------------------
+# 10. NETWORK ADAPTERS
 # ------------------------------------------------------------
 
 function Get-NetworkAdapterInventory {
@@ -912,7 +1197,7 @@ function Get-NetworkAdapterInventory {
 }
 
 # ------------------------------------------------------------
-# 9. DISK SUMMARY
+# 11. DISK SUMMARY
 # ------------------------------------------------------------
 
 function Get-DiskSummary {
@@ -937,7 +1222,7 @@ function Get-DiskSummary {
 }
 
 # ------------------------------------------------------------
-# 10. SYNTHETIC RDP TEST CASES
+# 12. SYNTHETIC RDP TEST CASES
 # Examples only. Not real connection history.
 # ------------------------------------------------------------
 
@@ -958,7 +1243,7 @@ function Get-SyntheticRDPTests {
 }
 
 # ------------------------------------------------------------
-# 11. SYNTHETIC RUN MRU TEST CASES
+# 13. SYNTHETIC RUN MRU TEST CASES
 # Examples only. Not actual user activity.
 # ------------------------------------------------------------
 
@@ -979,7 +1264,7 @@ function Get-SyntheticRunMRUTests {
 }
 
 # ------------------------------------------------------------
-# 12. SYNTHETIC HTTPS REPORT TRANSMISSION
+# 14. SYNTHETIC HTTPS REPORT TRANSMISSION
 #
 # Only synthetic test fixtures are transmitted.
 # Real local inventory is NOT transmitted.
@@ -1276,11 +1561,72 @@ $Results.RDPEventLogs |
     Format-Table LogName, Available, RecordCount, IsEnabled, CollectionStatus `
     -AutoSize
 
-Write-Host "Only event-log metadata was collected."
-Write-Host "Real RDP session history was not transmitted."
+Write-Host "Event-log metadata collected."
 
 # ------------------------------------------------------------
-# 22. NETWORK ADAPTERS
+# 22. ACTUAL RDP SESSION HISTORY
+# ------------------------------------------------------------
+
+Show-Section "ACTUAL RDP SESSION HISTORY (LOCAL READ-ONLY)"
+
+$Results.ActualRDPHistory = Get-ActualRDPHistory
+
+Write-Host "Saved RDP client registry entries found: $($Results.ActualRDPHistory.SavedRDPServerCount)"
+Write-Host "Relevant RDP event records found: $($Results.ActualRDPHistory.EventRecordCount)"
+Write-Host "RDP registry source status:"
+$Results.ActualRDPHistory.RegistrySources | Format-Table RegistryPath, Status, EntriesRead -AutoSize
+Write-Host "Event-log query window: last $($Results.ActualRDPHistory.EventQueryWindowDays) days"
+
+if ($Results.ActualRDPHistory.SavedRDPServerCount -gt 0) {
+    Write-Host ""
+    Write-Host "Saved RDP client targets (registry artifacts; not proof by themselves of a successful connection):"
+    $Results.ActualRDPHistory.SavedRDPServers |
+        Format-Table Server, UsernameHint, MRUValueName, Source -AutoSize
+}
+else {
+    Write-Host "No saved RDP client targets were found in this user's registry key."
+}
+
+Write-Host ""
+Write-Host "RDP event-log query status:"
+$Results.ActualRDPHistory.EventLogs |
+    Format-Table LogName, Status, EventsRead -AutoSize
+
+if ($Results.ActualRDPHistory.EventRecordCount -gt 0) {
+    Write-Host ""
+    Write-Host "Relevant RDP event records (newest first):"
+    $Results.ActualRDPHistory.EventRecords |
+        Format-List TimeCreated, Source, EventID, RecordID, Message
+}
+else {
+    Write-Host "No matching RDP event records were returned for the selected period."
+}
+
+Write-Host "Actual RDP history is displayed locally only; it is not transmitted to Kali."
+
+# ------------------------------------------------------------
+# 23. ACTUAL RUN MRU HISTORY
+# ------------------------------------------------------------
+
+Show-Section "ACTUAL RUN MRU HISTORY (LOCAL READ-ONLY)"
+
+$Results.ActualRunMRU = Get-ActualRunMRUHistory
+
+Write-Host "Run MRU registry status: $($Results.ActualRunMRU.CollectionStatus)"
+Write-Host "Actual Run MRU entries found: $($Results.ActualRunMRU.EntryCount)"
+
+if ($Results.ActualRunMRU.EntryCount -gt 0) {
+    $Results.ActualRunMRU.Entries |
+        Format-Table MRUPosition, ValueName, Command, Source -Wrap -AutoSize
+}
+else {
+    Write-Host "No Run MRU entries were returned. The key may be empty, absent, or inaccessible."
+}
+
+Write-Host "Actual Run MRU history is displayed locally only; it is not transmitted to Kali."
+
+# ------------------------------------------------------------
+# 24. NETWORK ADAPTERS
 # ------------------------------------------------------------
 
 Show-Section "NETWORK ADAPTERS"
@@ -1289,7 +1635,7 @@ $Results.NetworkAdapters = @(Get-NetworkAdapterInventory)
 $Results.NetworkAdapters | Format-Table -AutoSize
 
 # ------------------------------------------------------------
-# 23. DISK SUMMARY
+# 25. DISK SUMMARY
 # ------------------------------------------------------------
 
 Show-Section "DISK SUMMARY"
@@ -1298,7 +1644,7 @@ $Results.Disks = @(Get-DiskSummary)
 $Results.Disks | Format-Table -AutoSize
 
 # ------------------------------------------------------------
-# 24. SYNTHETIC RDP TEST CASES
+# 26. SYNTHETIC RDP TEST CASES
 # ------------------------------------------------------------
 
 Show-Section "SYNTHETIC RDP TEST CASES"
@@ -1307,7 +1653,7 @@ $rdp = @(Get-SyntheticRDPTests)
 $rdp | Format-Table -AutoSize
 
 # ------------------------------------------------------------
-# 25. SYNTHETIC RUN MRU TEST CASES
+# 27. SYNTHETIC RUN MRU TEST CASES
 # ------------------------------------------------------------
 
 Show-Section "SYNTHETIC RUN MRU TEST CASES"
@@ -1318,14 +1664,18 @@ $mru | Format-Table -AutoSize
 $Results.SyntheticActivity = [PSCustomObject]@{
     RDPTests = $rdp
     RunMRUTests = $mru
-    RealUserActivityCollected = $false
+    ActualRDPHistoryCollectedLocally = $true
+    ActualRunMRUCollectedLocally = $true
+    RealUserActivityTransmitted = $false
 }
 
 Write-Host ""
-Write-Host "Real user activity collected: False" -ForegroundColor Green
+Write-Host "Actual RDP history collected locally: True"
+Write-Host "Actual Run MRU history collected locally: True"
+Write-Host "Real user activity transmitted: False" -ForegroundColor Green
 
 # ------------------------------------------------------------
-# 26. HTTPS NETWORK TRANSMISSION
+# 28. HTTPS NETWORK TRANSMISSION
 # ------------------------------------------------------------
 
 Show-Section "HTTPS NETWORK TRANSMISSION"
@@ -1344,7 +1694,7 @@ else {
 }
 
 # ------------------------------------------------------------
-# 27. SCOPE AND EXECUTION METADATA
+# 29. SCOPE AND EXECUTION METADATA
 # ------------------------------------------------------------
 
 $Results.Timestamp = (Get-Date).ToString("o")
@@ -1356,20 +1706,23 @@ $Results.Scope = [PSCustomObject]@{
 
     RDPConfigurationReadOnly = $true
     RDPEventLogMetadataLocalOnly = $true
-    RDPHistoryIsSyntheticForTransmission = $true
+    ActualRDPHistoryCollectedLocally = $true
+    ActualRDPHistoryTransmitted = $false
 
     PuTTYSessionMetadataLocalOnly = $true
     PuTTYKeyReferenceStatusCollected = $true
     PrivateKeyContentsRead = $false
     PrivateKeyPathsDisplayed = $false
 
-    RunMRUIsSynthetic = $true
+    ActualRunMRUCollectedLocally = $true
+    ActualRunMRUTransmitted = $false
+    SyntheticRDPAndRunMRUTestFixturesTransmitted = $true
     RealUserActivityTransmitted = $false
     ConfigurationModified = $false
 }
 
 # ------------------------------------------------------------
-# 28. FINAL SUMMARY
+# 30. FINAL SUMMARY
 # ------------------------------------------------------------
 
 Show-Section "LOCAL ENUMERATION SUMMARY"
@@ -1393,6 +1746,9 @@ $Results.Summary = [PSCustomObject]@{
     NLAEnabled = $Results.RDPConfiguration.NLAEnabled
     RDPFirewallRulesFound = $Results.RDPConfiguration.FirewallRuleCount
     RDPEventLogsChecked = $Results.RDPEventLogs.Count
+    ActualRDPSavedRegistryEntriesFound = $Results.ActualRDPHistory.SavedRDPServerCount
+    ActualRDPEventRecordsFound = $Results.ActualRDPHistory.EventRecordCount
+    ActualRunMRUEntriesFound = $Results.ActualRunMRU.EntryCount
 
     NetworkAdaptersFound = $Results.NetworkAdapters.Count
     DiskDrivesFound = $Results.Disks.Count
@@ -1407,7 +1763,7 @@ $Results.Summary = [PSCustomObject]@{
 $Results.Summary | Format-List
 
 # ------------------------------------------------------------
-# 29. FINAL IN-MEMORY JSON REPORT
+# 31. FINAL IN-MEMORY JSON REPORT
 # ------------------------------------------------------------
 
 Show-Section "FINAL IN-MEMORY JSON REPORT"
@@ -1448,10 +1804,167 @@ https://192.168.1.14:8443/lab-report
 
 Only synthetic test metadata is transmitted.
 
+### Step 10 - Open Windows PowerShell
+
+Navigate to the project directory:
+
+```powershell
+cd C:\Windows-Host-Enumeration-Lab
+```
+
+### Step 11 - Implement Actual RDP Session History Collection
+
+Added the `Get-ActualRDPHistory` function to the PowerShell script.
+
+The function reads the actual RDP-related Registry locations:
+
+```powershell
+HKCU:\Software\Microsoft\Terminal Server Client\Default
+```
+
+```powershell
+HKCU:\Software\Microsoft\Terminal Server Client\Servers
+```
+
+It also collects events from the following Windows Event Logs:
+
+```powershell
+Microsoft-Windows-TerminalServices-LocalSessionManager/Operational
+```
+
+```powershell
+Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational
+```
+
+The function uses the following event IDs:
+
+- LocalSessionManager: 21, 22, 23, 24, 25
+- RemoteConnectionManager: 1149
+
+The collection is read-only and retrieves relevant records from the previous 30 days, with a limit of 100 records per log.
+
+### Step 12 - Implement Actual Run MRU Collection
+
+Added the `Get-ActualRunMRUHistory` function to read actual previously executed commands from the Windows Registry.
+
+Registry location:
+
+```powershell
+HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU
+```
+
+The function retrieves the registry values and follows the `MRUList` ordering.
+
+It also records the collection status and number of actual entries found.
+
+### Step 13 - Save and Execute the Updated Script
+
+Save the updated PowerShell script:
+
+```text
+Ctrl + S
+```
+
+Return to PowerShell and execute:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+Run the updated script:
+
+```powershell
+.\scripts\Windows-Host-Enumeration.ps1
+```
+
+The script collects the actual RDP history and Run MRU entries as part of the enumeration process.
+
+### Step 14 - Verify Actual RDP Event Log Collection
+
+The RDP Event Log metadata was checked using:
+
+```powershell
+Get-WinEvent -ListLog "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"
+```
+
+```powershell
+Get-WinEvent -ListLog "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational"
+```
+
+The logs were available and enabled.
+
+The updated script successfully retrieved actual RDP-related event records from the Windows host.
+
+### Step 15 - Verify Actual Run MRU Registry Entries
+
+The Run MRU registry key was checked using:
+
+```powershell
+$RunMRUPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"
+```
+
+```powershell
+Test-Path $RunMRUPath
+```
+
+Read the registry values:
+
+```powershell
+Get-ItemProperty -Path $RunMRUPath
+```
+
+The actual collection returned two entries:
+
+- `calc.exe`
+- `notepad.exe`
+
+Collection status: `Success`.
+
+### Step 16 - Verify the Kali Linux HTTPS Receiver
+
+Switch to the Kali Linux terminal and navigate to the project directory:
+
+```bash
+cd ~/Windows-Host-Enumeration-Lab
+```
+
+Query the HTTPS receiver:
+
+```bash
+curl -k https://127.0.0.1:8443/lab-results
+```
+
+The receiver returned two successfully received synthetic test reports.
+
+The reports showed:
+
+```json
+{
+    "count": 2,
+    "storage": "memory_only"
+}
+```
+
+The report payload included:
+
+```json
+{
+    "report_type": "synthetic_test_report",
+    "execution_status": "completed"
+}
+```
+
+Synthetic test data was kept separate from the actual RDP history and Run MRU information collected locally on Windows.
+
+The updated PowerShell script completed successfully and displayed:
+
+```text
+ENUMERATION COMPLETED
+```
 ---
 
 ## My Solution:
 
-[View My Solution:](https://youtu.be/fVIdo4YIjp4)
+[View My Solution:](https://youtu.be/zG-l7qBKMQw)
 
 ---
